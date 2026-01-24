@@ -1,0 +1,1102 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: clickhouse-server-sa
+  namespace: clickstack
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::241854781759:role/cb-prod-us-e1-clickhouse-server-role
+
+---
+
+apiVersion: v1
+stringData:
+  clickhouse_admin_password: ""
+  ingestion_user_password: ""
+  readonly_user_password: ""
+kind: Secret
+metadata:
+  name: ch-secrets
+  namespace: clickstack
+type: Opaque
+
+---
+
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-nvme
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
+
+---
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: clickhouse-ddl-scripts
+  namespace: clickstack
+data:
+  initializer.sh: |
+    #!/bin/sh
+    set -e
+
+    # Configuration
+    BASE_REPLICA_COUNT=${BASE_REPLICA_COUNT:-3}
+    MAX_WAIT_TIME=${MAX_WAIT_TIME:-300}
+    CHECK_INTERVAL=${CHECK_INTERVAL:-5}
+    CLUSTER_NAME=${CLUSTER_NAME:-main}
+    INIT_SLEEP_TIME=${INIT_SLEEP_TIME:-30}
+
+    # Paths
+    CLUSTER_INIT_SQL="/opt/ch-init/cluster-init.sql"
+    LOG_FILE="/var/lib/clickhouse/initialization.log"
+    INIT_MARKER="/var/lib/clickhouse/.initialized"
+
+    # Redirect all output to log file
+    exec >> "$LOG_FILE" 2>&1
+
+    echo "=========================================="
+    echo "ClickHouse Initialization Script"
+    echo "Started at: $(date)"
+    echo "=========================================="
+
+    echo "=========================================="
+    echo "Initial wait for ${INIT_SLEEP_TIME} seconds"
+    sleep "$INIT_SLEEP_TIME"
+    echo "=========================================="
+
+    echo "=========================================="
+    echo "ClickHouse Initialization Script"
+    echo "After wait: $(date)"
+    echo "=========================================="
+
+    # Parse pod name to get replica info
+    POD_NAME=$(hostname)
+    echo "=========================================="
+    echo "Pod name: $POD_NAME"
+    echo "=========================================="
+
+    # Extract region, shard and replica from pod name
+    # New format: chi-<region>-main-<shard>-<replica>-<ordinal>
+    # Examples: chi-ap-se2-main-0-0-0, chi-us-e1-main-0-1-0, chi-eu-c1-main-0-2-0
+
+    # First, detect the region by checking known patterns
+    REGION=""
+    if echo "$POD_NAME" | grep -q "chi-ap-se2-"; then
+      REGION="ap-se2"
+      # Remove region prefix to parse the rest
+      REMAINDER=$(echo "$POD_NAME" | sed 's/chi-ap-se2-//')
+    elif echo "$POD_NAME" | grep -q "chi-us-e1-"; then
+      REGION="us-e1"
+      REMAINDER=$(echo "$POD_NAME" | sed 's/chi-us-e1-//')
+    elif echo "$POD_NAME" | grep -q "chi-eu-c1-"; then
+      REGION="eu-c1"
+      REMAINDER=$(echo "$POD_NAME" | sed 's/chi-eu-c1-//')
+    else
+      # Fallback to old format without region
+      echo "Warning: Could not detect region from pod name, assuming old format"
+      REGION="unknown"
+      REMAINDER=$(echo "$POD_NAME" | sed 's/chi-//')
+    fi
+
+    # Now extract shard and replica from the remainder
+    # Remainder format: main-<shard>-<replica>-<ordinal>
+    SHARD_INDEX=$(echo "$REMAINDER" | cut -d'-' -f2)
+    REPLICA_INDEX=$(echo "$REMAINDER" | cut -d'-' -f3)
+
+    echo "Detected Region: $REGION"
+    echo "Detected Shard: $SHARD_INDEX, Replica: $REPLICA_INDEX"
+    echo "Base replica count: $BASE_REPLICA_COUNT"
+    echo "Cluster name: $CLUSTER_NAME"
+
+    # Wait for ClickHouse TCP + SQL
+    wait_for_clickhouse() {
+      echo "Waiting for ClickHouse to be ready..."
+      i=1
+      while [ $i -le 60 ]; do
+        if clickhouse-client --host=localhost --query="SELECT 1" >/dev/null 2>&1; then
+          echo "✓ ClickHouse is ready"
+          return 0
+        fi
+        echo "  Waiting for ClickHouse... attempt $i/60"
+        sleep 5
+        i=$((i + 1))
+      done
+      echo "✗ ClickHouse failed to start"
+      return 1
+    }
+
+    # Wait until Keeper (ZooKeeper/ClickHouse Keeper) is reachable from this node
+    wait_for_keeper() {
+      echo "Waiting for Keeper to be reachable from ClickHouse..."
+      i=1
+      while [ $i -le 60 ]; do
+        if clickhouse-client --host=localhost --query="
+            SET allow_unrestricted_reads_from_keeper = 1;
+            SELECT 1
+            FROM system.zookeeper
+            WHERE path = '/clickhouse'
+            LIMIT 1;
+          " >/dev/null 2>&1; then
+          echo "✓ Keeper is reachable from ClickHouse"
+          return 0
+        fi
+        echo "  Waiting for Keeper... attempt $i/60"
+        sleep 5
+        i=$((i + 1))
+      done
+      echo '✗ Keeper not ready from ClickHouse after waiting'
+      return 1
+    }
+
+    # Get number of replicas that can participate in clusterAllReplicas()
+    get_active_replica_count() {
+      # One row per reachable replica
+      clickhouse-client --host=localhost \
+        --query="SELECT count() FROM clusterAllReplicas('$CLUSTER_NAME', system.one)" \
+        2>/dev/null || echo "0"
+    }
+
+    # Run initialization from SQL file with password substitution
+    run_initialization() {
+      echo "Running initialization..."
+
+      if [ ! -f "$CLUSTER_INIT_SQL" ]; then
+        echo "✗ Init SQL file not found: $CLUSTER_INIT_SQL"
+        return 1
+      fi
+
+      # Check if passwords are set
+      if [ -z "$INGESTION_PASSWORD" ] || [ -z "$READONLY_PASSWORD" ]; then
+        echo "✗ Error: User passwords not set in environment variables"
+        return 1
+      fi
+
+      # Create a temporary file with substituted passwords
+      TEMP_SQL="/tmp/cluster_init_substituted.sql"
+
+      echo "Substituting passwords in SQL file..."
+      sed -e "s|{{INGESTION_PASSWORD}}|${INGESTION_PASSWORD}|g" \
+          -e "s|{{READONLY_PASSWORD}}|${READONLY_PASSWORD}|g" \
+          "$CLUSTER_INIT_SQL" > "$TEMP_SQL"
+
+      echo "Executing SQL with substituted passwords (ON CLUSTER)..."
+      # Use more generous timeouts for cluster-wide init
+      if ! clickhouse-client --host=localhost \
+           --multiquery \
+           --echo \
+           --verbose \
+           < "$TEMP_SQL" > /tmp/clickhouse_init.log 2>&1; then
+        echo "✗ Initialization failed! Check /tmp/clickhouse_init.log for details"
+        rm -f "$TEMP_SQL"
+        return 1
+      fi
+
+      echo "✓ Initialization completed successfully!"
+      rm -f "$TEMP_SQL"
+      return 0
+    }
+
+    # Main logic
+    echo "=========================================="
+    echo "Starting ClickHouse Initializer"
+    echo "=========================================="
+
+    # Wait for ClickHouse and Keeper to be ready
+    wait_for_clickhouse || exit 1
+    wait_for_keeper || exit 1
+
+    # Normalize replica number
+    REPLICA_NUM=$(echo "$REPLICA_INDEX" | sed 's/^0*//')
+    [ -z "$REPLICA_NUM" ] && REPLICA_NUM=0
+
+    echo "=========================================="
+    echo "Initialization Decision Logic"
+    echo "Replica number: $REPLICA_NUM"
+    echo "Base replica count: $BASE_REPLICA_COUNT"
+    echo "=========================================="
+
+    # Case 1: First replica (0-0) - run ON CLUSTER init after all base replicas reachable
+    if [ "$SHARD_INDEX" = "0" ] && [ "$REPLICA_INDEX" = "0" ]; then
+      echo "➤ This is the first replica (0-0)"
+      echo "➤ Waiting for all base replicas to be reachable via clusterAllReplicas('$CLUSTER_NAME')..."
+
+      elapsed=0
+      while [ $elapsed -lt $MAX_WAIT_TIME ]; do
+        ACTIVE_REPLICAS=$(get_active_replica_count)
+        echo "  Active replicas: $ACTIVE_REPLICAS / $BASE_REPLICA_COUNT"
+
+        if [ "$ACTIVE_REPLICAS" -ge "$BASE_REPLICA_COUNT" ]; then
+          echo "✓ All base replicas are ready for cluster queries"
+          echo "➤ Running initialization..."
+          if ! run_initialization; then
+            echo "✗ Initialization failed on first replica, aborting"
+            exit 1
+          fi
+          break
+        fi
+
+        sleep "$CHECK_INTERVAL"
+        elapsed=$((elapsed + CHECK_INTERVAL))
+      done
+
+      if [ $elapsed -ge $MAX_WAIT_TIME ]; then
+        echo "✗ Timeout waiting for all replicas. Only $ACTIVE_REPLICAS/$BASE_REPLICA_COUNT replicas ready."
+        exit 1
+      fi
+
+    # Case 2: New replica added after initial deployment
+    elif [ "$REPLICA_NUM" -ge "$BASE_REPLICA_COUNT" ]; then
+      echo "➤ This is a new replica (replica $REPLICA_NUM >= base count $BASE_REPLICA_COUNT)"
+      echo "➤ Running initialization for new replica (local objects only via ON CLUSTER)..."
+      if ! run_initialization; then
+        echo "✗ Initialization for new replica failed"
+        exit 1
+      fi
+
+    # Case 3: Other base replicas - rely on first replica doing ON CLUSTER
+    else
+      echo "➤ This is replica $REPLICA_NUM (part of initial deployment)"
+      echo "➤ First replica will handle initialization with ON CLUSTER; this replica will just wait"
+      sleep 30
+    fi
+
+    echo "=========================================="
+    echo "✓ Initialization process completed!"
+    echo "=========================================="
+
+  cluster-init.sql: |
+    -- ClickHouse Initialization SQL
+    -- This file contains all DDL statements to set up the otel_logs database and users
+
+    -- Create database with distributed execution
+    CREATE DATABASE IF NOT EXISTS otel_logs ON CLUSTER main;
+
+    -- Create the main logs table with distributed execution - s3 only storage
+    CREATE TABLE IF NOT EXISTS otel_logs.logs_local ON CLUSTER main
+    (
+        `Timestamp`          DateTime64(9) CODEC(Delta(8), ZSTD(1)),
+        `TimestampTime`      DateTime      DEFAULT toDateTime(Timestamp),
+        `TraceId`            String        CODEC(ZSTD(1)),
+        `SpanId`             String        CODEC(ZSTD(1)),
+        `TraceFlags`         UInt8,
+        `SeverityText`       LowCardinality(String) CODEC(ZSTD(1)),
+        `SeverityNumber`     UInt8,
+        `ServiceName`        LowCardinality(String) CODEC(ZSTD(1)),
+        `Body`               String        CODEC(ZSTD(1)),
+        `ResourceSchemaUrl`  LowCardinality(String) CODEC(ZSTD(1)),
+        `ResourceAttributes` JSON(max_dynamic_paths=30,max_dynamic_types=2),
+        `ScopeSchemaUrl`     LowCardinality(String) CODEC(ZSTD(1)),
+        `ScopeName`          String        CODEC(ZSTD(1)),
+        `ScopeVersion`       LowCardinality(String) CODEC(ZSTD(1)),
+        `ScopeAttributes`    JSON(max_dynamic_paths=30,max_dynamic_types=2),
+        `LogAttributes`      JSON(max_dynamic_paths=150, max_dynamic_types=2),
+
+        `domain`        LowCardinality(String) MATERIALIZED LogAttributes.domain,
+        `action_type`   LowCardinality(String) MATERIALIZED LogAttributes.action_type,
+        `status_code`   UInt16                 MATERIALIZED toUInt16OrZero(LogAttributes.status),
+        `error_code`    LowCardinality(String) MATERIALIZED LogAttributes.error_code,
+        `host`          LowCardinality(String) MATERIALIZED ResourceAttributes.ec2.tag.Name,
+        `request_id`    String                 MATERIALIZED LogAttributes.request_id,
+        `version`       LowCardinality(String) MATERIALIZED LogAttributes.app_version,
+        `cell`          LowCardinality(String) MATERIALIZED LogAttributes.cell,
+        `cell_class`    LowCardinality(String) MATERIALIZED LogAttributes.cell_class,
+        `cell_combined` LowCardinality(String) ALIAS concat(cell, '-', cell_class),
+
+        INDEX bf_domain       domain      TYPE bloom_filter(0.01)  GRANULARITY 4,
+        INDEX bf_action_type  action_type TYPE bloom_filter(0.01)  GRANULARITY 4,
+        INDEX bf_host         host        TYPE bloom_filter(0.01)  GRANULARITY 4,
+        INDEX bf_status_code  status_code TYPE set(20)             GRANULARITY 1
+    )
+    ENGINE = ReplicatedMergeTree(
+        '/clickhouse/tables/{shard}/{database}/{table}','{replica}'
+    )
+    PARTITION BY toDate(Timestamp)
+    ORDER BY (ServiceName, Timestamp, action_type, domain)
+    TTL
+        toDate(Timestamp) + INTERVAL 2 DAY TO VOLUME 's3',
+        toDate(Timestamp) + INTERVAL 90 DAY DELETE
+    SETTINGS
+        ttl_only_drop_parts = 1,
+        storage_policy = 'hot_cold',
+        parts_to_delay_insert = 300,
+        parts_to_throw_insert = 500,
+        min_age_to_force_merge_seconds = 86400,
+        enable_max_bytes_limit_for_min_age_to_force_merge = 1,
+        max_bytes_to_merge_at_max_space_in_pool = 10737418240,
+        max_bytes_to_merge_at_min_space_in_pool = 3221225472,
+        number_of_free_entries_in_pool_to_lower_max_size_of_merge = 11,
+        number_of_free_entries_in_pool_to_execute_mutation = 21,
+        number_of_free_entries_in_pool_to_execute_optimize_entire_partition = 21;
+
+    -- Create anomaly_detections_raw table
+    CREATE TABLE IF NOT EXISTS otel_logs.anomaly_detections_raw ON CLUSTER main
+    (
+        `detection_timestamp` DateTime64(3) CODEC(Delta(8), ZSTD(1)),
+        `detection_time` DateTime DEFAULT toDateTime(detection_timestamp),
+        `inserted_at` DateTime DEFAULT now(),
+        `service_name` LowCardinality(String) CODEC(ZSTD(1)),
+        `domain` String CODEC(ZSTD(1)),
+        `action_type` String CODEC(ZSTD(1)),
+        `status_code` LowCardinality(String) CODEC(ZSTD(1)),
+        `error_code` LowCardinality(String) CODEC(ZSTD(1)),
+        `error_rate` Float64 CODEC(ZSTD(1)),
+        `errors` Int64 CODEC(ZSTD(1)),
+        `rpm` Float64 CODEC(ZSTD(1)),
+        `baseline_exists` UInt8,
+        `hist_error_rate_max` Float64 CODEC(ZSTD(1)),
+        `hist_error_rate_mean` Float64 CODEC(ZSTD(1)),
+        `hist_error_rate_median` Float64 CODEC(ZSTD(1)),
+        `hist_error_rate_std` Float64 CODEC(ZSTD(1)),
+        `hist_errors_mean` Float64 CODEC(ZSTD(1)),
+        `oldest_full_error_days_back` Float64 CODEC(ZSTD(1)),
+        `l0_hist_count` Int64 CODEC(ZSTD(1)),
+        `l1_hist_count` Int64 CODEC(ZSTD(1)),
+        `z_score` Float64 CODEC(ZSTD(1)),
+        `robust_z` Float64 CODEC(ZSTD(1)),
+        `poisson_z` Float64 CODEC(ZSTD(1)),
+        `bucket1` Int64 CODEC(ZSTD(1)),
+        `bucket2` Int64 CODEC(ZSTD(1)),
+        `bucket3` Int64 CODEC(ZSTD(1)),
+        `union_bucket` Int64 CODEC(ZSTD(1)),
+        `metrics_json` String CODEC(ZSTD(1))
+    )
+    ENGINE = ReplicatedMergeTree(
+        '/clickhouse/tables/{shard}/{database}/{table}','{replica}'
+    )
+    PARTITION BY toYYYYMMDD(detection_timestamp)
+    ORDER BY (service_name, inserted_at, detection_timestamp, domain, action_type)
+    TTL detection_time + toIntervalDay(35)
+    SETTINGS
+        ttl_only_drop_parts = 1,
+        parts_to_delay_insert = 300,
+        parts_to_throw_insert = 500,
+        min_age_to_force_merge_seconds = 86400,
+        enable_max_bytes_limit_for_min_age_to_force_merge = 1,
+        max_bytes_to_merge_at_max_space_in_pool = 1073741824,
+        max_bytes_to_merge_at_min_space_in_pool = 209715200,
+        number_of_free_entries_in_pool_to_lower_max_size_of_merge = 11,
+        number_of_free_entries_in_pool_to_execute_mutation = 21,
+        number_of_free_entries_in_pool_to_execute_optimize_entire_partition = 21;
+
+    -- Create domain_actiontype_anomaly_records table
+    CREATE TABLE IF NOT EXISTS otel_logs.domain_actiontype_anomaly_records ON CLUSTER main
+    (
+        `timestamp` DateTime,
+        `ServiceName` LowCardinality(String),
+        `cell` LowCardinality(String),
+        `action_type` String,
+        `error_code` String,
+        `status_code` String,
+        `domain` String,
+        `anomaly_type` LowCardinality(String),
+        `confidence` LowCardinality(String),
+        `anomaly_severity` LowCardinality(String),
+        `error_rate` Float64,
+        `error_rate_max` Float64,
+        `rpm` UInt64,
+        `errors` UInt64,
+        `z_score` Float64,
+        `robust_z_score` Float64,
+        `poisson_z_score` Float64,
+        `baseline_exists` UInt8,
+        `new_pattern` UInt8,
+        `domain_count` UInt32,
+        `request_ids` Array(String),
+        `historical_window_start` DateTime,
+        `historical_window_end` DateTime,
+        `log_url` String,
+        `historical_comparison_timestamps` Array(DateTime),
+        `detection_time` DateTime,
+        `metadata` String,
+        INDEX idx_service ServiceName TYPE set(10) GRANULARITY 1,
+        INDEX idx_status_code status_code TYPE set(20) GRANULARITY 1,
+        INDEX idx_error_code error_code TYPE bloom_filter(0.01) GRANULARITY 1,
+        INDEX idx_domain domain TYPE bloom_filter(0.01) GRANULARITY 4,
+        INDEX idx_action_type action_type TYPE bloom_filter(0.01) GRANULARITY 4,
+        INDEX idx_cell cell TYPE set(5) GRANULARITY 1,
+        INDEX idx_anomaly_type anomaly_type TYPE set(3) GRANULARITY 1,
+        INDEX idx_confidence confidence TYPE set(3) GRANULARITY 1,
+        INDEX idx_severity anomaly_severity TYPE set(3) GRANULARITY 1,
+        INDEX idx_baseline_exists baseline_exists TYPE set(2) GRANULARITY 1,
+        INDEX idx_new_pattern new_pattern TYPE set(2) GRANULARITY 1
+    )
+    ENGINE = ReplicatedMergeTree(
+        '/clickhouse/tables/{shard}/{database}/{table}','{replica}'
+    )
+    PARTITION BY toYYYYMMDD(timestamp)
+    ORDER BY (timestamp, ServiceName, cell, action_type, error_code, status_code, domain, anomaly_type)
+    TTL timestamp + toIntervalDay(35)
+    SETTINGS
+        ttl_only_drop_parts = 1,
+        parts_to_delay_insert = 300,
+        parts_to_throw_insert = 500,
+        min_age_to_force_merge_seconds = 86400,
+        enable_max_bytes_limit_for_min_age_to_force_merge = 1,
+        max_bytes_to_merge_at_max_space_in_pool = 1073741824,
+        max_bytes_to_merge_at_min_space_in_pool = 209715200,
+        number_of_free_entries_in_pool_to_lower_max_size_of_merge = 11,
+        number_of_free_entries_in_pool_to_execute_mutation = 21,
+        number_of_free_entries_in_pool_to_execute_optimize_entire_partition = 21;
+
+    -- Create domain_actiontype_error_count table
+    CREATE TABLE IF NOT EXISTS otel_logs.domain_actiontype_error_count ON CLUSTER main
+    (
+        `timestamp` DateTime,
+        `ServiceName` LowCardinality(String),
+        `cell` LowCardinality(String),
+        `action_type` LowCardinality(String),
+        `error_code` LowCardinality(String),
+        `status_code` UInt16,
+        `domain` LowCardinality(String),
+        `cnt` UInt64,
+        INDEX idx_service ServiceName TYPE set(10) GRANULARITY 1,
+        INDEX idx_status_code status_code TYPE set(20) GRANULARITY 1,
+        INDEX idx_error_code error_code TYPE bloom_filter(0.01) GRANULARITY 4,
+        INDEX idx_domain domain TYPE bloom_filter(0.01) GRANULARITY 4,
+        INDEX idx_action_type action_type TYPE bloom_filter(0.01) GRANULARITY 4,
+        INDEX idx_cell cell TYPE set(5) GRANULARITY 1
+    )
+    ENGINE = ReplicatedSummingMergeTree(
+        '/clickhouse/tables/{shard}/{database}/{table}','{replica}'
+    )
+    PARTITION BY toYYYYMMDD(timestamp)
+    ORDER BY (timestamp, ServiceName, cell, action_type, status_code, error_code, domain)
+    TTL timestamp + toIntervalDay(35)
+    SETTINGS
+        ttl_only_drop_parts = 1,
+        parts_to_delay_insert = 300,
+        parts_to_throw_insert = 500,
+        min_age_to_force_merge_seconds = 86400,
+        enable_max_bytes_limit_for_min_age_to_force_merge = 1,
+        max_bytes_to_merge_at_max_space_in_pool = 1073741824,
+        max_bytes_to_merge_at_min_space_in_pool = 209715200,
+        number_of_free_entries_in_pool_to_lower_max_size_of_merge = 11,
+        number_of_free_entries_in_pool_to_execute_mutation = 21,
+        number_of_free_entries_in_pool_to_execute_optimize_entire_partition = 21;
+
+    -- Create domain_actiontype_success_count table
+    CREATE TABLE IF NOT EXISTS otel_logs.domain_actiontype_success_count ON CLUSTER main
+    (
+        `timestamp` DateTime,
+        `ServiceName` LowCardinality(String),
+        `cell` LowCardinality(String),
+        `action_type` LowCardinality(String),
+        `domain` LowCardinality(String),
+        `cnt` UInt64,
+        INDEX idx_service ServiceName TYPE set(10) GRANULARITY 1,
+        INDEX idx_domain domain TYPE bloom_filter(0.01) GRANULARITY 4,
+        INDEX idx_action_type action_type TYPE bloom_filter(0.01) GRANULARITY 4,
+        INDEX idx_cell cell TYPE set(5) GRANULARITY 1
+    )
+    ENGINE = ReplicatedSummingMergeTree(
+        '/clickhouse/tables/{shard}/{database}/{table}','{replica}'
+    )
+    PARTITION BY toYYYYMMDD(timestamp)
+    ORDER BY (ServiceName, timestamp, cell, action_type, domain)
+    TTL timestamp + toIntervalDay(35)
+    SETTINGS
+        ttl_only_drop_parts = 1,
+        parts_to_delay_insert = 300,
+        parts_to_throw_insert = 500,
+        min_age_to_force_merge_seconds = 86400,
+        enable_max_bytes_limit_for_min_age_to_force_merge = 1,
+        max_bytes_to_merge_at_max_space_in_pool = 1073741824,
+        max_bytes_to_merge_at_min_space_in_pool = 209715200,
+        number_of_free_entries_in_pool_to_lower_max_size_of_merge = 11,
+        number_of_free_entries_in_pool_to_execute_mutation = 21,
+        number_of_free_entries_in_pool_to_execute_optimize_entire_partition = 21;
+
+    
+    -- Create domain_actiontype_metrics table
+    CREATE TABLE IF NOT EXISTS otel_logs.domain_actiontype_metrics ON CLUSTER main
+    (
+        `timestamp`     DateTime,
+        `ServiceName`   LowCardinality(String),
+        `cell`          LowCardinality(String),
+        `domain`        LowCardinality(String),
+        `action_type`   LowCardinality(String),
+        `error_code`    LowCardinality(String),
+        `status_code`   UInt16,
+        `error_count`   UInt64,
+        `success_count` UInt64,
+        `total_count`   UInt64,
+        INDEX idx_domain domain TYPE bloom_filter(0.01) GRANULARITY 1,
+        INDEX idx_status_code status_code TYPE set(40) GRANULARITY 1,
+        INDEX idx_action_type action_type TYPE bloom_filter(0.01) GRANULARITY 1,
+        INDEX idx_error_code error_code TYPE set(100) GRANULARITY 1
+    )
+    ENGINE = ReplicatedSummingMergeTree(
+        '/clickhouse/tables/{shard}/{database}/{table}','{replica}'
+    )
+    PARTITION BY toYYYYMMDD(timestamp)
+    ORDER BY (ServiceName, timestamp, cell, action_type, error_code, status_code, domain)
+    TTL timestamp + toIntervalDay(35)
+    SETTINGS ttl_only_drop_parts = 1,
+        parts_to_delay_insert = 300,
+        parts_to_throw_insert = 500,
+        max_bytes_to_merge_at_max_space_in_pool = 1073741824,
+        max_bytes_to_merge_at_min_space_in_pool = 209715200,
+        enable_max_bytes_limit_for_min_age_to_force_merge = 1,
+        min_age_to_force_merge_seconds = 86400,
+        number_of_free_entries_in_pool_to_lower_max_size_of_merge = 11,
+        number_of_free_entries_in_pool_to_execute_mutation = 21,
+        number_of_free_entries_in_pool_to_execute_optimize_entire_partition = 21;
+
+    CREATE TABLE IF NOT EXISTS otel_logs.anomaly_events ON CLUSTER main
+    (
+        `event_id` UUID DEFAULT generateUUIDv4(),
+        `algo_id` String,
+        `anomaly_name` String,
+        `service_name` String,
+        `cell` String,
+        `domain` String,
+        `group_key` String,
+        `group_fields_json` String,
+        `metric_fields_json` String,
+        `metadata_json` String,
+        `anomaly_state` String DEFAULT 'new',
+        `event_type` String DEFAULT 'detection',
+        `confidence` String DEFAULT 'medium',
+        `request_ids` Array(String) DEFAULT [],
+        `detected_at` DateTime DEFAULT now(),
+        `created_at` DateTime DEFAULT now(),
+        INDEX idx_anomaly_events_state anomaly_state TYPE set(0) GRANULARITY 1,
+        INDEX idx_anomaly_events_event_type event_type TYPE set(0) GRANULARITY 1,
+        INDEX idx_anomaly_events_domain domain TYPE set(0) GRANULARITY 1,
+        INDEX idx_anomaly_events_cell cell TYPE set(0) GRANULARITY 1,
+        INDEX idx_anomaly_events_detected_at detected_at TYPE minmax GRANULARITY 1,
+        INDEX idx_anomaly_events_created_at created_at TYPE minmax GRANULARITY 1
+    )
+    ENGINE = ReplicatedMergeTree(
+        '/clickhouse/tables/{shard}/{database}/{table}','{replica}'
+    )
+    PARTITION BY toYYYYMM(detected_at)
+    ORDER BY (algo_id, service_name, anomaly_name, detected_at, group_key, domain)
+    TTL created_at + toIntervalDay(90)
+    SETTINGS ttl_only_drop_parts = 1,
+        parts_to_delay_insert = 300,
+        parts_to_throw_insert = 500,
+        max_bytes_to_merge_at_max_space_in_pool = 1073741824,
+        max_bytes_to_merge_at_min_space_in_pool = 209715200,
+        enable_max_bytes_limit_for_min_age_to_force_merge = 1,
+        min_age_to_force_merge_seconds = 86400,
+        number_of_free_entries_in_pool_to_lower_max_size_of_merge = 11,
+        number_of_free_entries_in_pool_to_execute_mutation = 21,
+        number_of_free_entries_in_pool_to_execute_optimize_entire_partition = 21;
+
+
+    CREATE TABLE IF NOT EXISTS otel_logs.anomaly_current_state ON CLUSTER main
+    (
+        `event_id` UUID,
+        `algo_id` String,
+        `anomaly_name` String,
+        `service_name` String,
+        `cell` String,
+        `domain` String,
+        `group_key` String,
+        `group_fields_json` String,
+        `metric_fields_json` String,
+        `metadata_json` String,
+        `anomaly_state` String DEFAULT 'new',
+        `confidence` String DEFAULT 'medium',
+        `detected_at` DateTime DEFAULT now(),
+        `created_at` DateTime DEFAULT now(),
+        `event_type` String DEFAULT 'detection',
+        `request_ids` Array(String) DEFAULT [],
+        `last_alert_sent_at` DateTime DEFAULT toDateTime(0),
+        `alert_count` UInt32 DEFAULT 0,
+        `thread_ts` String DEFAULT '',
+        `updated_at` DateTime DEFAULT now(),
+        INDEX idx_anomaly_state_state anomaly_state TYPE set(0) GRANULARITY 1,
+        INDEX idx_anomaly_state_event_type event_type TYPE set(0) GRANULARITY 1,
+        INDEX idx_anomaly_state_domain domain TYPE set(0) GRANULARITY 1,
+        INDEX idx_anomaly_state_cell cell TYPE set(0) GRANULARITY 1,
+        INDEX idx_anomaly_state_detected_at detected_at TYPE minmax GRANULARITY 1,
+        INDEX idx_anomaly_state_created_at created_at TYPE minmax GRANULARITY 1
+    )
+    ENGINE = ReplicatedReplacingMergeTree('/clickhouse/tables/{shard}/{database}/{table}','{replica}', updated_at)
+    PARTITION BY toYYYYMM(detected_at)
+    ORDER BY (algo_id, service_name, anomaly_name, group_key, domain, cell)
+    SETTINGS ttl_only_drop_parts = 1,
+        parts_to_delay_insert = 300,
+        parts_to_throw_insert = 500,
+        max_bytes_to_merge_at_max_space_in_pool = 1073741824,
+        max_bytes_to_merge_at_min_space_in_pool = 209715200,
+        enable_max_bytes_limit_for_min_age_to_force_merge = 1,
+        min_age_to_force_merge_seconds = 86400,
+        number_of_free_entries_in_pool_to_lower_max_size_of_merge = 11,
+        number_of_free_entries_in_pool_to_execute_mutation = 21,
+        number_of_free_entries_in_pool_to_execute_optimize_entire_partition = 21;
+
+    CREATE MATERIALIZED VIEW IF NOT EXISTS otel_logs.anomaly_current_state_mv ON CLUSTER main
+    TO otel_logs.anomaly_current_state AS
+    SELECT
+        event_id,
+        algo_id,
+        anomaly_name,
+        service_name,
+        cell,
+        domain,
+        group_key,
+        group_fields_json,
+        metric_fields_json,
+        metadata_json,
+        anomaly_state,
+        confidence,
+        detected_at,
+        created_at,
+        event_type,
+        request_ids,
+        toDateTime(0) AS last_alert_sent_at,
+        toUInt32(0) AS alert_count,
+        '' AS thread_ts,
+        now() AS updated_at
+    FROM otel_logs.anomaly_events;
+
+    CREATE MATERIALIZED VIEW IF NOT EXISTS otel_logs.domain_actiontype_metrics_mv ON CLUSTER main
+    TO otel_logs.domain_actiontype_metrics
+    AS
+    SELECT
+        toStartOfMinute(Timestamp)            AS timestamp,
+        ServiceName,
+        cell_combined                         AS cell,
+        domain,
+        action_type,
+        error_code,
+        status_code,
+        countIf(
+            (status_code BETWEEN 400 AND 599)
+            OR (action_type = '/api/internal/kvl' AND status_code = 200 AND error_code != '')
+        )                                      AS error_count,
+        countIf(
+            status_code = 200
+            AND (action_type != '/api/internal/kvl' OR error_code = '')
+        )                                      AS success_count,
+        count()                                AS total_count
+    FROM otel_logs.logs_local
+    WHERE action_type != ''
+    GROUP BY
+        ServiceName,
+        timestamp,
+        cell,
+        domain,
+        action_type,
+        error_code,
+        status_code;
+
+    -- Create materialized view for error count
+    CREATE MATERIALIZED VIEW IF NOT EXISTS otel_logs.domain_actiontype_error_count_mview ON CLUSTER main
+    TO otel_logs.domain_actiontype_error_count
+    (
+        `timestamp` DateTime,
+        `ServiceName` LowCardinality(String),
+        `cell` LowCardinality(String),
+        `action_type` LowCardinality(String),
+        `error_code` LowCardinality(String),
+        `status_code` UInt16,
+        `domain` LowCardinality(String),
+        `cnt` UInt64
+    )
+    AS SELECT
+        ServiceName,
+        toStartOfMinute(Timestamp) AS timestamp,
+        cell_combined AS cell,
+        action_type,
+        error_code,
+        status_code,
+        domain,
+        count() AS cnt
+    FROM otel_logs.logs_local
+    WHERE ((status_code >= 400) AND (status_code <= 599)) OR
+          ((action_type = '/api/internal/kvl') AND (status_code = 200) AND (error_code != ''))
+    GROUP BY
+        ServiceName,
+        timestamp,
+        cell,
+        action_type,
+        error_code,
+        status_code,
+        domain;
+
+    -- Create materialized view for success count
+    CREATE MATERIALIZED VIEW IF NOT EXISTS otel_logs.domain_actiontype_success_count_mview ON CLUSTER main
+    TO otel_logs.domain_actiontype_success_count
+    (
+        `timestamp` DateTime,
+        `ServiceName` LowCardinality(String),
+        `cell` LowCardinality(String),
+        `action_type` LowCardinality(String),
+        `domain` LowCardinality(String),
+        `cnt` UInt64
+    )
+    AS SELECT
+        ServiceName,
+        toStartOfMinute(Timestamp) AS timestamp,
+        cell_combined AS cell,
+        action_type,
+        domain,
+        countIf((status_code = 200) AND ((action_type != '/api/internal/kvl') OR (error_code = ''))) AS cnt
+    FROM otel_logs.logs_local
+    GROUP BY
+        ServiceName,
+        timestamp,
+        cell,
+        action_type,
+        domain;
+
+    CREATE VIEW IF NOT EXISTS otel_logs.domain_actiontype_metrics_mview ON CLUSTER main AS
+    SELECT
+        e.timestamp,
+        e.ServiceName,
+        e.cell,
+        e.action_type,
+        e.error_code,
+        e.status_code,
+        e.domain,
+        e.cnt AS error_count,
+        coalesce(s.cnt, 0) AS success_count,
+        e.cnt + coalesce(s.cnt, 0) AS total_rpm,
+        if((e.cnt + coalesce(s.cnt, 0)) > 0, e.cnt / (e.cnt + coalesce(s.cnt, 0)), 0) AS error_rate,
+        if((coalesce(s.cnt, 0) = 0) AND (e.cnt > 0), 1, 0) AS is_full_error
+    FROM otel_logs.domain_actiontype_error_count AS e
+    LEFT JOIN otel_logs.domain_actiontype_success_count AS s
+      ON e.timestamp = s.timestamp
+      AND e.ServiceName = s.ServiceName
+      AND e.cell = s.cell
+      AND e.action_type = s.action_type
+      AND e.domain = s.domain;
+
+    -- Create users with distributed execution
+    CREATE USER IF NOT EXISTS ingestion_user ON CLUSTER main
+        IDENTIFIED WITH sha256_password BY '{{INGESTION_PASSWORD}}'
+        SETTINGS PROFILE ingestion;
+
+    CREATE USER IF NOT EXISTS readonly_user ON CLUSTER main
+        IDENTIFIED WITH sha256_password BY '{{READONLY_PASSWORD}}'
+        SETTINGS PROFILE readonly_profile;
+
+    -- Grant permissions
+    GRANT SELECT, INSERT, CREATE TABLE, CREATE VIEW ON otel_logs.* TO ingestion_user ON CLUSTER main;
+    GRANT DELETE ON otel_logs.logs_local TO ingestion_user ON CLUSTER main;
+    GRANT DELETE ON otel_logs.domain_actiontype_error_count TO ingestion_user ON CLUSTER main;
+    GRANT DELETE ON otel_logs.domain_actiontype_metrics TO ingestion_user ON CLUSTER main;
+    GRANT SELECT ON otel_logs.* TO readonly_user ON CLUSTER main;
+    GRANT SELECT ON system.* TO readonly_user ON CLUSTER main;
+    GRANT REMOTE ON *.* TO readonly_user ON CLUSTER main;
+    GRANT SHOW ON *.* TO readonly_user ON CLUSTER main;
+
+---
+
+apiVersion: "clickhouse-keeper.altinity.com/v1"
+kind: ClickHouseKeeperInstallation
+metadata:
+  name: us-e1
+  namespace: clickstack
+spec:
+  configuration:
+    clusters:
+      - name: keeper
+        layout:
+          replicasCount: 3
+    settings:
+      keeper_server/tcp_port: "2181"
+      listen_host: "0.0.0.0"
+  defaults:
+    templates:
+      podTemplate: keeper-pod
+      dataVolumeClaimTemplate: keeper-storage
+
+  templates:
+    podTemplates:
+      - name: keeper-pod
+        spec:
+          securityContext:
+            runAsUser: 101
+            runAsGroup: 101
+            fsGroup: 101
+          nodeSelector:
+            ch_keeper: "true"
+          containers:
+            - name: clickhouse-keeper
+              image: altinity/clickhouse-keeper:25.3.6.10034.altinitystable
+              imagePullPolicy: IfNotPresent
+              ports:
+                - name: client
+                  containerPort: 2181
+              volumeMounts:
+                - name: keeper-storage
+                  mountPath: /var/lib/clickhouse-keeper
+    volumeClaimTemplates:
+      - name: keeper-storage
+        spec:
+          accessModes: ["ReadWriteOnce"]
+          storageClassName: gp3-xfs
+          resources:
+            requests:
+              storage: 10Gi
+
+---
+
+apiVersion: "clickhouse.altinity.com/v1"
+kind: "ClickHouseInstallation"
+metadata:
+  name: us-e1
+  namespace: clickstack
+spec:
+  defaults:
+    storageManagement:
+      provisioner: StatefulSet
+      reclaimPolicy: Retain
+    templates:
+      podTemplate: ch-pod
+      dataVolumeClaimTemplate: data
+      # cache PVC is separate, see pod volumeClaimTemplates
+      clusterServiceTemplate: headless
+
+  configuration:
+    zookeeper:
+      nodes:
+        - host: chk-us-e1-keeper-0-0.clickstack.svc
+          port: 2181
+        - host: chk-us-e1-keeper-0-1.clickstack.svc
+          port: 2181
+        - host: chk-us-e1-keeper-0-2.clickstack.svc
+          port: 2181
+
+    settings:
+      background_pool_size: 32
+      background_move_pool_size: 8
+
+    profiles:
+      default/max_threads: 24
+      default/max_execution_time: 120
+      default/max_memory_usage: 16000000000
+      default/enable_filesystem_cache: 1
+      default/enable_filesystem_cache_on_write_operations: 1
+
+      # ingestion profile
+      ingestion/max_threads: 24
+      ingestion/max_insert_threads: 15
+      ingestion/max_execution_time: 60
+      ingestion/max_memory_usage: 16000000000
+      ingestion/input_format_parallel_parsing: 1
+      ingestion/enable_filesystem_cache: 1
+      ingestion/enable_filesystem_cache_on_write_operations: 1
+
+      # readonly profile
+      readonly_profile/readonly: 2
+      readonly_profile/max_threads: 16
+      readonly_profile/max_execution_time: 60
+      readonly_profile/max_memory_usage: 8000000000
+      readonly_profile/read_overflow_mode: "break"
+      readonly_profile/cancel_http_readonly_queries_on_client_close: 1
+
+    quotas:
+      default/interval/duration: 3600
+      default/interval/errors: 0
+      default/interval/queries: 0
+      default/interval/result_rows: 0
+      default/interval/read_rows: 0
+      default/interval/execution_time: 0
+
+    users:
+      default/profile: default
+      default/networks/ip:
+        - "::/0"
+      default/quota: default
+      default/access_management: 1
+
+      clickhouse_admin/profile: default
+      clickhouse_admin/networks/ip:
+        - "::/0"
+      clickhouse_admin/quota: default
+      clickhouse_admin/password_sha256_hex: ""
+      clickhouse_admin/grants/query:
+        - "GRANT ALL ON *.* WITH GRANT OPTION"
+
+    files:
+      config.d/10-ports.xml: |
+        <?xml version="1.0"?>
+        <clickhouse>
+        <listen_host>0.0.0.0</listen_host>
+        <http_port>8123</http_port>
+        <tcp_port>9000</tcp_port>
+        <interserver_http_port>9009</interserver_http_port>
+        </clickhouse>
+
+      config.d/20-logger.xml: |
+        <?xml version="1.0"?>
+        <clickhouse>
+          <logger>
+            <level>information</level>
+            <console>true</console>
+          </logger>
+        </clickhouse>
+
+      config.d/30-storage-s3only.xml: |
+        <?xml version="1.0"?>
+        <clickhouse>
+          <!-- Metadata & tmp dirs live on the tiny gp3 PVC mounted at /var/lib/clickhouse -->
+          <path>/var/lib/clickhouse/</path>
+          <tmp_path>/var/lib/clickhouse/tmp/</tmp_path>
+
+          <storage_configuration>
+            <disks>
+              <!-- S3 Cold storage with cache -->
+              <s3_disk>
+                <type>s3</type>
+                <endpoint>https://s3.us-east-1.amazonaws.com/cb-prod-us-e1-clickhouse-backup/s3_disk/{installation}/{replica}</endpoint>
+                <use_environment_credentials>true</use_environment_credentials>
+                <metadata_path>/var/lib/clickhouse/disks/s3_data/</metadata_path>
+                <prefer_not_to_merge>true</prefer_not_to_merge>
+              </s3_disk>
+
+              <s3_disk_cache>
+                <type>cache</type>
+                <disk>s3_disk</disk>
+                <path>/var/lib/clickhouse/s3_cache/</path>
+                <max_size>400Gi</max_size>
+                <cache_on_write_operations>true</cache_on_write_operations>
+              </s3_disk_cache>
+            </disks>
+
+            <policies>
+              <!-- Only logs_local table uses this policy for S3 tiering -->
+              <hot_cold>
+                <move_factor>0.1</move_factor>
+                <volumes>
+                  <default>
+                    <disk>default</disk>
+                  </default>
+                  <s3>
+                    <disk>s3_disk_cache</disk>
+                  </s3>
+                </volumes>
+              </hot_cold>
+            </policies>
+          </storage_configuration>
+        </clickhouse>
+    clusters:
+      - name: main
+        layout:
+          shardsCount: 1
+          replicasCount: 3
+        templates:
+          podTemplate: ch-pod
+          dataVolumeClaimTemplate: metadata
+          clusterServiceTemplate: headless
+
+  templates:
+    podTemplates:
+      - name: ch-pod
+        spec:
+          serviceAccountName: clickhouse-server-sa
+          securityContext:
+            runAsUser: 101
+            runAsGroup: 101
+            fsGroup: 101
+
+          volumes:
+            - name: s3cache
+              hostPath:
+                path: /mnt/nvme/ch-s3cache
+                type: DirectoryOrCreate
+            - name: init-scripts
+              configMap:
+                name: clickhouse-ddl-scripts
+                defaultMode: 0755
+          # Spread replicas across zones / nodes with NVMe PVs
+          topologySpreadConstraints:
+            - maxSkew: 1
+              topologyKey: topology.kubernetes.io/zone
+              whenUnsatisfiable: DoNotSchedule
+              labelSelector:
+                matchLabels:
+                  app: clickhouse
+          nodeSelector:
+            ch-cache-node: "true"
+
+          containers:
+            - name: clickhouse
+              image: altinity/clickhouse-server:25.3.6.10034.altinitystable
+              imagePullPolicy: IfNotPresent
+              ports:
+                - { name: http,        containerPort: 8123 }
+                - { name: native,      containerPort: 9000 }
+                - { name: interserver, containerPort: 9009 }
+              env:
+                - name: BASE_REPLICA_COUNT
+                  value: "3"
+                - name: MAX_WAIT_TIME
+                  value: "600"
+                - name: CLUSTER_NAME
+                  value: "main"
+                - name: INGESTION_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: ch-secrets
+                      key: ingestion_user_password
+                - name: READONLY_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: ch-secrets
+                      key: readonly_user_password
+              envFrom:
+                - secretRef:
+                    name: ch-secrets
+              volumeMounts:
+                - name: data
+                  mountPath: /var/lib/clickhouse
+                - name: s3cache
+                  mountPath: /var/lib/clickhouse/s3_cache
+                - name: init-scripts
+                  mountPath: /opt/ch-init
+              lifecycle:
+                postStart:
+                  exec:
+                    command:
+                      - /bin/sh
+                      - -c
+                      - |
+                        # Run initialization in background to not block container startup
+                        /opt/ch-init/initializer.sh &
+              startupProbe:
+                httpGet: { path: /ping, port: 8123 }
+                failureThreshold: 60
+                periodSeconds: 5
+              readinessProbe:
+                httpGet: { path: /ping, port: 8123 }
+                initialDelaySeconds: 10
+                periodSeconds: 10
+                timeoutSeconds: 2
+                failureThreshold: 6
+              livenessProbe:
+                httpGet: { path: /ping, port: 8123 }
+                initialDelaySeconds: 60
+                periodSeconds: 20
+                timeoutSeconds: 3
+                failureThreshold: 6
+              resources:
+                requests: { cpu: "2", memory: "16Gi" }
+                limits:   { cpu: "3.9", memory: "31Gi" }
+
+    volumeClaimTemplates:
+      - name: data
+        spec:
+          accessModes: [ "ReadWriteOnce" ]
+          storageClassName: gp3-xfs
+          resources:
+            requests:
+              storage: 400Gi
+
+    serviceTemplates:
+      - name: headless
+        generateName: ch-us-e1-headless
+        spec:
+          clusterIP: None
+          ports:
+            - { name: http,        port: 8123, targetPort: 8123 }
+            - { name: client,      port: 9000, targetPort: 9000 }
+            - { name: interserver, port: 9009, targetPort: 9009 }
